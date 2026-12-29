@@ -107,6 +107,20 @@ public:
     bool can_pack_mtp4()const noexcept;
     static std::array<SpeculativeVerification,8> verify_mtp4_batch(
         const std::array<TextDecoder*,8>& lanes,const std::array<int,8>& anchors);
+    // TP2 CUDA-Graph packed MTP4 multi-lane decode: `count` lanes (2..4) each
+    // propose 4 drafts and verify [anchor, draft1..4] at per-lane width W=5 with
+    // lane-private KV pages, GDN recurrence slots, PLE histories, hyper-connection
+    // streams and indexer states. MoE is batched over all C*5 rows (draft MoE
+    // stays per lane at T=1) inside captured CUDA Graphs; attention/HC/GDN and
+    // the LM head run per lane within native T bounds (volta_w8_head T<=8).
+    struct VerifierAlignment;
+    bool can_pack_tp2_mtp4() const noexcept;
+    static bool can_verify_tp2_mtp4_batch(const std::array<TextDecoder*,8>& lanes,std::size_t count) noexcept;
+    static std::array<SpeculativeVerification,8> verify_tp2_mtp4_batch(
+        const std::array<TextDecoder*,8>& lanes,std::size_t count,
+        const std::array<std::int32_t,8>& anchors);
+    static void commit_tp2_mtp4_batch(const std::array<TextDecoder*,8>& lanes,std::size_t count,
+        const std::array<int,8>& counts,std::span<const VerifierAlignment> alignments);
     bool can_pack_external()const noexcept;
     bool dense_external_block()const noexcept;
     static std::array<SpeculativeVerification,8> verify_external_batch(

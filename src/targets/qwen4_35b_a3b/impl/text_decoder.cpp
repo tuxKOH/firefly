@@ -94,10 +94,14 @@ int index_score_capacity(int capacity,int chunk){
     return static_cast<int>(std::min(index_score_budget,static_cast<std::size_t>((capacity+3)/4)*index_query_capacity(chunk)));
 }
 Tensor matrix(const Tensor& storage,int rows,int tokens){return Tensor(storage.data,storage.dtype,{rows,tokens});}
+Tensor matrix(const DeviceBuffer& storage,int rows,int tokens){return Tensor(storage.p,DType::FP16,{rows,tokens});}
 Tensor columns(const Tensor& source,int first,int count){
     return Tensor(static_cast<std::byte*>(source.data)+source.nb[1]*first,source.dtype,{source.ne[0],count});
 }
-void copy(const Tensor& source,Tensor& destination,cudaStream_t stream){
+struct TensorRef : Tensor {
+    TensorRef(Tensor v):Tensor(v){}
+};
+void copy(const Tensor& source,Tensor destination,cudaStream_t stream){
     if(source.dtype!=destination.dtype || source.numel()!=destination.numel())throw std::logic_error("Qwen4 state copy extents disagree");
     CUDA_CHECK(cudaMemcpyAsync(destination.data,source.data,source.bytes(),cudaMemcpyDeviceToDevice,stream));
 }
@@ -2539,6 +2543,16 @@ public:
         throw std::invalid_argument("BF16 bound vocabulary requires SM70");
 #endif
     }
+    // Batched candidate forward over C independent lanes (C=2..8).
+    // Uses lane-0's activation buffers b.residual/b.mixed/b.branch of shape [rows, C]
+    // for batched HC mixes, Q/K/V/out and GDN projections, MoE and LM head.
+    // Per-lane attention, GDN recurrence and PLE conv write into each lane's own
+    // private KV pages, GDN snapshot slots, PLE records and index records.
+    // Row-concatenated candidate forward across C independent lanes (C=2..8).
+    // Amortizes all heavy weight-bound GEMMs (QKV/GDN-in projections, MoE experts
+    // and LM head) over T=C columns in one pass, while keeping per-lane HC residual
+    // transitions, attention, GDN recurrence and PLE histories on each lane's own
+    // native buffers (tokens=1 per lane).
     void main_body(int tokens,int start,bool snapshots,bool device_candidates=false,bool overlap_verifier=false,
                    LongSelection selection=LongSelection::Fresh,bool record_state=false){
         // PLE consumes the complete layer-zero carrier. Thereafter each wide
@@ -2679,6 +2693,219 @@ public:
         }
         if(bound_head_request_ && snapshots && !observer_)bounded_vocabulary(tokens);
     }
+    // ---------------- TP2 packed MTP4 multi-lane helpers ----------------
+    // Every lane's attention/GDN/PLE/HC/KV/indexer state lives in that lane's
+    // OWN Rank objects on rank 0 and rank 1. TP2 W16 HC kernels internally
+    // exchange partial branches/injections between rank 0 and rank 1 of the
+    // SAME lane's hcx_tp2 scratch, so lane i's HC kernels for rank 0 and rank 1
+    // are enqueued consecutively. MoE partial outputs are summed across ranks
+    // per lane via ops::allreduce_sum.
+    void tp2_argmax_into(int tokens,Vocabulary vocabulary,int dst_col) {
+        const bool proposal=vocabulary==Vocabulary::Proposal;
+        const bool aligned=vocabulary==Vocabulary::Aligned;
+        const int rows=aligned?alignment_width_:proposal?proposal_width_:Config::vocabulary/ranks_;
+        std::array<Tensor,2> values,indices,winners;
+        for(int r=0;r<2;++r){
+            set(r);auto& b=rank_[r].b;const auto stream=execution_.dev[r]->stream;
+            values[r]=Tensor(b.winner_values.data,DType::FP32,{tokens});
+            indices[r]=Tensor(b.winner_indices.data,DType::I32,{tokens});
+            auto* dst=dst_col<0?static_cast<int*>(b.winners.data):static_cast<int*>(b.candidates.data)+dst_col;
+            winners[r]=Tensor(dst,DType::I32,{tokens});
+            auto logits=matrix(b.logits,rows,tokens);
+            ops::argmax_with_value(logits,values[r],indices[r],rows,stream);
+            const auto& map=aligned?b.alignment_map:proposal?b.proposal_map:b.vocabulary_map;
+            const auto* token_map=static_cast<const int*>(map.data)+r*rows;
+            ops::proposal_remap_token_ids(indices[r],token_map,rows,stream);
+            values[r]=values[r].view({1,tokens});indices[r]=indices[r].view({1,tokens});
+        }
+        // Packet argmax uses lane-private P2P mailboxes on rank streams and does
+        // not read graph_body_ when invoked directly.
+        const std::array packets{rank_[0].b.argmax_packets,rank_[1].b.argmax_packets};
+        const std::array epochs{rank_[0].b.argmax_epoch,rank_[1].b.argmax_epoch};
+        ops::argmax_packet_tp2(std::span(values).first(2),std::span(indices).first(2),
+            std::span(winners).first(2),packets,epochs,0,execution_,*events_);
+    }
+
+    void tp2_lane_proposals(Impl* d,const ProposalGraphProfile& profile) {
+        const int start=d->frontier_;
+        const auto seed=d->aligned_logits_?Vocabulary::Aligned:Vocabulary::Full;
+        constexpr std::array<float,4> long_tp2_strengths{.5F,1.F,1.F,1.F};
+        const bool long_tp2=profile.causal==CausalProposalProfile::Long &&
+            d->rank_[0].weights.head.qtype==QType::W8G128_F16S;
+        const auto& strengths=long_tp2?long_tp2_strengths:mtp4_causal_proposal_strengths;
+        const float bonus_margin=long_tp2?1.F:mtp4_bonus_margin;
+        const bool causal_proposals=profile.causal!=CausalProposalProfile::None;
+        for(int rank=0;rank<2;++rank){
+            d->set(rank);auto& b=d->rank_[rank].b;
+            CUDA_CHECK(cudaMemcpyAsync(b.candidates.data,b.input_ids.data,sizeof(int),
+                cudaMemcpyDeviceToDevice,d->execution_.dev[rank]->stream));
+        }
+        for(int i=0;i<4;++i){
+            if(i)d->mtp_body(1,start+i-1,true,i,i==1,false,false,-1,profile.draft_selection);
+            const auto head=i?(d->optimized_proposals_?Vocabulary::Proposal:Vocabulary::Full):seed;
+            // Match native propose_device on TP2: causal fused rerank only for
+            // non-Full heads; Full seed uses local rerank + packet argmax.
+            if(causal_proposals && d->tp2_packet_graphs_ && head!=Vocabulary::Full){
+                d->fused_proposal(i,head,false,profile.causal,strengths[i],bonus_margin);
+            }else{
+                if(causal_proposals)d->rerank_proposals(i,head,profile.causal,strengths[i]);
+                d->tp2_argmax_into(1,head,i+1);
+            }
+        }
+        d->aligned_logits_=false;
+        d->mtp_frontier_=start+3;
+    }
+
+    // Target verifier across `count` independent lanes at per-lane width W=5.
+    // Mirrors main_body(width,start,snapshots=true,device_candidates=true) for
+    // TP2 HCX W16 (sum_hc = hcx = true; W16 HC reduces peer branch internally).
+    // MoE is fused over all C*5 rows; LM head runs per lane at T=5 (native W8
+    // head T1..8 domain) so no oversized head kernel is instantiated.
+    void tp2_packed_verifier_body(const std::array<Impl*,4>& lanes,int count) {
+        constexpr int width=tp2_packed_width;
+        const int moe_rows=count*width;
+        for(int r=0;r<2;++r){
+            set(r);
+            for(int i=0;i<count;++i){
+                auto* d=lanes[i];auto& rank=d->rank_[r];auto& b=rank.b;
+                const auto stream=execution_.dev[r]->stream;
+                CUDA_CHECK(cudaMemcpyAsync(b.ids.data,b.candidates.data,width*sizeof(int),
+                    cudaMemcpyDeviceToDevice,stream));
+                ops::fill_i32_positions(b.accepted,width,stream);
+                auto positions=matrix(b.positions,width,1);
+                d->stage_positions(rank,positions,stream);
+                auto input=matrix(b.ids,width,1),embedding=matrix(b.embedding,2048,width);
+                auto residual=matrix(b.residual,8192,width);
+                ops::embedding(input,rank.weights.embedding,embedding,stream);
+                for(int s=0;s<4;++s)put_stream(embedding,residual,s,stream);
+            }
+        }
+        int gi=0,ai=0;
+        for(int layer=0;layer<40;++layer){
+            const bool qsa=Config::is_qsa(layer);
+            if(layer==1)for(int i=0;i<count;++i){
+                for(int r=0;r<2;++r){
+                    set(r);auto& d=*lanes[i];
+                    d.ple(d.rank_[r],width,execution_.dev[r]->stream,false);
+                }
+            }
+            if(layer<=1)for(int i=0;i<count;++i){
+                lanes[i]->mix_hc(width,HcStage::Attention,layer);
+            }
+            for(int i=0;i<count;++i){
+                auto* d=lanes[i];
+                const int start=d->frontier_;
+                const int envelope_end=std::min(d->capacity_,start+width+1);
+                const int groups=std::max(1,(envelope_end+3)/4);
+                for(int r=0;r<2;++r){
+                    set(r);auto& rank=d->rank_[r];const auto stream=execution_.dev[r]->stream;
+                    const auto& w=rank.weights.layers[layer];
+                    if(qsa)d->attention(rank,ai,w.attention,width,start,true,0,stream,
+                        ProposalHistory::None,false,false,LongSelection::Fresh,false,groups);
+                    else d->gdn(rank,gi,w.gdn,width,stream,true,false,false);
+                }
+                d->hcx_mix(width,HcStage::Moe,layer,layer<=1,0,false,false);
+            }
+            // Batched MoE over C*5 rows per rank on rank stream. Dedicated
+            // packed_x/packed_out buffers are sized 24 columns (max C=4 -> 20).
+            for(int r=0;r<2;++r){
+                set(r);auto& rank=rank_[r];const auto stream=execution_.dev[r]->stream;
+                auto x=matrix(*tp2_packed_x_[r],2048,moe_rows);
+                auto y=matrix(*tp2_packed_out_[r],2048,moe_rows);
+                for(int i=0;i<count;++i)
+                    copy(matrix(lanes[i]->rank_[r].b.mixed,2048,width),columns(x,i*width,width),stream);
+                ops::sparse_moe(x,rank.weights.layers[layer].moe,y,*rank.workspace,stream,
+                    fast_decode_,rank.b.moe_control_counter);
+                for(int i=0;i<count;++i)
+                    copy(columns(y,i*width,width),matrix(lanes[i]->rank_[r].b.branch,2048,width),stream);
+            }
+            // Reduce each lane's MoE branch partials across rank 0/1. Order on
+            // rank streams is identical because we loop lanes in outer order.
+            // Match main_body: sum_hc=hcx is true here, so layers 1..39 leave
+            // MoE branch rank-partial and hcx_mix reduces peer branch internally.
+            // Only layer 0 (which uses gated_residual_add_w16 afterwards) needs
+            // an explicit TP2 allreduce of the MoE branch.
+            if(layer==0)for(int i=0;i<count;++i){
+                std::array<Tensor,2> partial,staging;
+                for(int r=0;r<2;++r){
+                    partial[r]=matrix(lanes[i]->rank_[r].b.branch,2048,width);
+                    staging[r]=matrix(lanes[i]->rank_[r].b.staging,2048,width);
+                }
+                ops::allreduce_sum(std::span(partial).first(2),std::span(staging).first(2),
+                    execution_,*events_);
+            }
+            if(layer==0)for(int i=0;i<count;++i)for(int r=0;r<2;++r){
+                set(r);auto& b=lanes[i]->rank_[r].b;
+                auto residual=Tensor(b.residual.data,b.residual.dtype,{2048,4,width});
+                ops::gated_residual_add_w16(matrix(b.branch,2048,width),matrix(b.injection,4,width),
+                    residual.view({8192,width}),execution_.dev[r]->stream);
+            }else for(int i=0;i<count;++i){
+                lanes[i]->hcx_mix(width,layer==39?HcStage::Final:HcStage::Attention,layer+1,
+                    false,0,false,false);
+            }
+            if(qsa)++ai;else ++gi;
+        }
+        for(int i=0;i<count;++i){
+            auto* d=lanes[i];
+            for(int r=0;r<2;++r){
+                set(r);auto& rank=d->rank_[r];auto& b=rank.b;const auto stream=execution_.dev[r]->stream;
+                auto out=matrix(b.logits,248320/ranks_,width);
+                d->vocabulary(rank,matrix(b.mixed,2048,width),nullptr,out,stream);
+                copy(matrix(b.residual,8192,width),matrix(b.target_hidden,8192,width),stream);
+            }
+            d->tp2_argmax_into(width,Vocabulary::Full,-1);
+            set(0);const auto stream0=execution_.dev[0]->stream;
+            CUDA_CHECK(cudaMemcpyAsync(d->ingress_->proposals,
+                static_cast<int*>(d->rank_[0].b.candidates.data)+1,4*sizeof(int),
+                cudaMemcpyDeviceToHost,stream0));
+            CUDA_CHECK(cudaMemcpyAsync(d->ingress_->targets,d->rank_[0].b.winners.data,
+                width*sizeof(int),cudaMemcpyDeviceToHost,stream0));
+        }
+    }
+
+    void run_tp2_packed_graph(int key,const std::vector<int>& signature,
+                              const std::function<void()>& body) {
+        sync();
+        if(tp2_packed_signature_!=signature){
+            tp2_packed_graphs_.clear();
+            tp2_packed_signature_=signature;
+        }
+        auto& graph=tp2_packed_graphs_[key];
+        if(!graph){
+            if(!graph_memory_baseline_ready_){
+                sync();graph_memory_baseline_=free_device_bytes();graph_memory_baseline_ready_=true;
+            }
+            for(int r=0;r<2;++r){
+                set(r);
+                const std::size_t bytes=2048ULL*24*sizeof(std::uint16_t);
+                tp2_packed_x_[r]=std::make_unique<DeviceBuffer>(bytes);
+                tp2_packed_out_[r]=std::make_unique<DeviceBuffer>(bytes);
+            }
+            if(!tp2_packed_host_)tp2_packed_host_=std::make_unique<PinnedHostBuffer>(
+                4*tp2_packed_meta_words*sizeof(std::int32_t));
+            graph=std::make_unique<Graph>();
+            const bool saved_body=graph_body_,saved_groups=graph_groups_;
+            graph_body_=true;
+            try{
+                std::array<DecodeGraphDeviceCapture,4> devices;
+                for(int r=0;r<2;++r)devices[r]={execution_.dev[r]->device,execution_.dev[r]->stream,&graph->local_definition[r]};
+                capture_device_graphs(std::span(devices).first(2),body);
+            }catch(...){graph_body_=saved_body;graph_groups_=saved_groups;graph.reset();throw;}
+            graph_body_=saved_body;graph_groups_=saved_groups;
+            for(int r=0;r<2;++r){
+                set(r);graph->local_executable[r].instantiate(graph->local_definition[r]);
+                graph->local_executable[r].upload(execution_.dev[r]->stream);
+            }
+            sync();
+            const auto free=free_device_bytes();
+            for(int r=0;r<2;++r)graph_residency_[r]=graph_memory_baseline_[r]>free[r]?graph_memory_baseline_[r]-free[r]:0;
+        }
+        std::array<DecodeGraphDeviceLaunch,4> launches;
+        for(int r=0;r<2;++r)launches[r]={&graph->local_executable[r],execution_.dev[r]->stream,
+            rank_[r].b.ingress.data,nullptr,0};
+        graph_launcher_->launch(std::span(launches).first(2));
+    }
+
     void advance_gdn_frontier(int accepted){
         if(!accepted)return;
         active_gdn_slot_=next_gdn_base_+accepted-1;
@@ -3407,6 +3634,14 @@ public:
     std::vector<std::unique_ptr<DecodeGraphPeerBridge>> bridges_;
     std::unique_ptr<DecodeGraphDeviceLauncher> graph_launcher_;
     std::map<std::tuple<int,int,int,int,int,bool,bool,bool,ProposalGraphProfile>,std::unique_ptr<Graph>> graphs_;
+    // TP2 packed multi-lane MTP4 state. Dedicated graph cache avoids colliding
+    // with TP4 packed_graphs_ slots or native graphs_ group-envelope eviction.
+    static constexpr int tp2_packed_width=5; // 1 anchor + 4 draft proposals
+    static constexpr int tp2_packed_meta_words=5;
+    std::map<int,std::unique_ptr<Graph>> tp2_packed_graphs_;
+    std::vector<int> tp2_packed_signature_;
+    std::unique_ptr<PinnedHostBuffer> tp2_packed_host_;
+    std::array<std::unique_ptr<DeviceBuffer>,2> tp2_packed_x_,tp2_packed_out_;
 };
 
 TextDecoder::TextDecoder(std::span<const ModelView> weights,ExecutionContext& execution,int context,int chunk,
@@ -3458,6 +3693,166 @@ void TextDecoder::restore_prefix_checkpoint(int frontier,std::span<const std::by
 void TextDecoder::restore_prefix_draft(std::span<const std::byte> image){impl_->restore_prefix_draft(image);}
 void TextDecoder::set_proposal_vocabulary(std::span<const std::int32_t> ids){impl_->set_proposal_vocabulary(ids);}
 void TextDecoder::prefill(std::span<const std::int32_t> ids,int start){impl_->run(ids,start,false);}
+
+bool TextDecoder::can_pack_tp2_mtp4()const noexcept{
+    const auto& d=*impl_;
+    return d.ranks_==2 && d.mtp_ && !d.dflash_resources_ && d.hcx_request_ &&
+        d.cuda_graph_ && d.fast_decode_ && d.tp2_packet_graphs_ && d.graph_launcher_ &&
+        d.rank_[0].auxiliary && d.rank_[1].auxiliary &&
+        d.rank_[0].gdn_replay.records.data && d.rank_[0].gdn_replay.records.ne[2]>=5 &&
+        d.verifier_width_>=5 && d.short_fp16_attention(5) && d.short_fp16_attention(1) &&
+        !d.observer_ && !d.vision_active_ && !d.ram_kv_.gpu_tokens && !d.bound_head_request_ &&
+        !d.pending_ && d.draft_checkpoint_<0 && d.mtp_frontier_==d.frontier_ &&
+        d.frontier_+5<=d.capacity_;
+}
+
+bool TextDecoder::can_verify_tp2_mtp4_batch(const std::array<TextDecoder*,8>& lanes,std::size_t count) noexcept{
+    if(count<2 || count>4 || !lanes[0])return false;
+    const auto& lead=*lanes[0]->impl_;
+    for(std::size_t i=0;i<count;++i){
+        if(!lanes[i])return false;
+        const auto& d=*lanes[i]->impl_;
+        if(!lanes[i]->can_pack_tp2_mtp4() ||
+           d.dense_request_!=lead.dense_request_ || d.hcx_request_!=lead.hcx_request_ ||
+           d.aligned_seed_request_!=lead.aligned_seed_request_ ||
+           d.optimized_proposals_!=lead.optimized_proposals_ ||
+           d.tp2_aligned_draft_request_!=lead.tp2_aligned_draft_request_ ||
+           d.long_mtp4_request_!=lead.long_mtp4_request_)
+            return false;
+    }
+    return true;
+}
+
+std::array<SpeculativeVerification,8> TextDecoder::verify_tp2_mtp4_batch(
+    const std::array<TextDecoder*,8>& lanes,std::size_t count_param,
+    const std::array<std::int32_t,8>& anchors){
+    if(!can_verify_tp2_mtp4_batch(lanes,count_param))
+        throw std::logic_error("TP2 packed MTP4 verification requires 2..4 eligible aligned MTP4 HCX lanes");
+    const int count=static_cast<int>(count_param);
+    for(int i=0;i<count;++i){
+        if(anchors[i]<0 || anchors[i]>=Config::vocabulary)
+            throw std::invalid_argument("TP2 packed MTP4 anchor outside vocabulary");
+    }
+    auto& lead=*lanes[0]->impl_;
+    std::array<Impl*,4> lane_impls{};
+    std::vector<int> signature{count,lead.dense_request_?1:0};
+    std::vector<ProposalGraphProfile> profiles(count);
+    std::vector<int> starts(count),anchors_v(count);
+    for(int i=0;i<count;++i){
+        auto& d=*lanes[i]->impl_;lane_impls[i]=&d;
+        d.begin_drafts();
+        const auto causal=d.causal_profile(d.frontier_);
+        profiles[i]=ProposalGraphProfile{.causal=causal,.fc_delta=false,
+            .draft_selection=LongSelection::Fresh};
+        starts[i]=d.frontier_;anchors_v[i]=anchors[i];
+        signature.push_back(static_cast<int>(causal));
+        signature.push_back(d.aligned_logits_?1:0);
+        signature.push_back(d.long_mtp4_request_?1:0);
+        const int env=std::max(starts[i]+5,starts[i]+lead.verifier_width_);
+        unsigned g=static_cast<unsigned>(std::max(1,(env+3)/4));
+        signature.push_back(static_cast<int>(std::bit_ceil(g)));
+    }
+    if(!lead.tp2_packed_host_)lead.tp2_packed_host_=std::make_unique<PinnedHostBuffer>(
+        4*Impl::tp2_packed_meta_words*sizeof(std::int32_t));
+    auto* host=static_cast<std::int32_t*>(lead.tp2_packed_host_->data());
+    for(int i=0;i<count;++i){
+        auto* d=lane_impls[i];auto* p=host+i*Impl::tp2_packed_meta_words;
+        p[0]=d->frontier_;p[1]=d->active_gdn_slot_;p[2]=d->next_gdn_base_;
+        p[3]=d->frontier_-d->proposal_history_base_;p[4]=anchors_v[i];
+    }
+
+    auto proposal_body=[&]{
+        for(int r=0;r<2;++r){
+            lead.set(r);const auto stream=lead.execution_.dev[r]->stream;
+            for(int i=0;i<count;++i){
+                auto& b=lane_impls[i]->rank_[r].b;
+                const auto* src=static_cast<const std::int32_t*>(lead.tp2_packed_host_->data())+
+                    i*Impl::tp2_packed_meta_words;
+                CUDA_CHECK(cudaMemcpyAsync(b.ingress.data,src,
+                    5*sizeof(std::int32_t),cudaMemcpyHostToDevice,stream));
+            }
+        }
+        for(int i=0;i<count;++i)lead.tp2_lane_proposals(lane_impls[i],profiles[i]);
+    };
+    auto verifier_body=[&]{
+        for(int r=0;r<2;++r){
+            lead.set(r);const auto stream=lead.execution_.dev[r]->stream;
+            for(int i=0;i<count;++i){
+                auto& b=lane_impls[i]->rank_[r].b;
+                const auto* src=static_cast<const std::int32_t*>(lead.tp2_packed_host_->data())+
+                    i*Impl::tp2_packed_meta_words;
+                CUDA_CHECK(cudaMemcpyAsync(b.ingress.data,src,
+                    4*sizeof(std::int32_t),cudaMemcpyHostToDevice,stream));
+            }
+        }
+        lead.tp2_packed_verifier_body(lane_impls,count);
+    };
+    try{
+        lead.run_tp2_packed_graph(1,signature,proposal_body);
+        // Proposal graph completes synchronously before host rewrites the
+        // pinned metadata (verifier overwrites the same header values anyway).
+        lead.sync();
+        lead.run_tp2_packed_graph(2,signature,verifier_body);
+        lead.sync();
+    }catch(...){
+        lead.sync();
+        for(int i=0;i<count;++i){
+            auto& d=*lane_impls[i];
+            d.pending_=0;d.pending_gdn_record_=false;d.draft_checkpoint_=-1;
+            d.mtp_frontier_=d.frontier_;d.aligned_logits_=false;
+        }
+        throw;
+    }
+
+    std::array<SpeculativeVerification,8> results;
+    for(int i=0;i<count;++i){
+        auto& d=*lane_impls[i];
+        d.pending_=Impl::tp2_packed_width;
+        d.pending_gdn_record_=true;
+        d.last_main_width_=Impl::tp2_packed_width;
+        d.external_feature_tokens_=0;
+        d.mtp_frontier_=d.frontier_+3;
+        d.aligned_logits_=false;
+        for(int r=0;r<2;++r){
+            d.logits_[r]=matrix(d.rank_[r].b.logits,248320/2,Impl::tp2_packed_width);
+            d.hidden_[r]=matrix(d.rank_[r].b.target_hidden,8192,Impl::tp2_packed_width);
+        }
+        results[i]={{d.ingress_->proposals,d.ingress_->proposals+4},
+                    {d.ingress_->targets,d.ingress_->targets+Impl::tp2_packed_width}};
+    }
+    return results;
+}
+
+void TextDecoder::commit_tp2_mtp4_batch(const std::array<TextDecoder*,8>& lanes,std::size_t count,
+    const std::array<int,8>& counts,std::span<const TextDecoder::VerifierAlignment> alignments){
+    if(count<1 || count>4 || alignments.size()<count)
+        throw std::invalid_argument("invalid TP2 packed MTP4 commit batch");
+    for(std::size_t i=0;i<count;++i){
+        auto& d=*lanes[i]->impl_;
+        if(!d.mtp_ || d.pending_!=5 || !d.pending_gdn_record_)
+            throw std::logic_error("TP2 packed MTP4 commit requires pending GDN-record verifier");
+        const auto ids=alignments[i].shifted_ids;
+        if(ids.size()!=static_cast<std::size_t>(counts[i]))
+            throw std::logic_error("TP2 packed MTP4 alignment extent mismatch");
+        d.validate_alignment(ids);
+    }
+    // Delegate to upstream's native commit+alignment pipeline per lane. All
+    // per-lane ingress, auxiliary GDN replay streams and events are disjoint;
+    // alignments run stream-ordered on the shared rank streams, with a single
+    // host synchronization afterwards in the caller (commit_and_align may
+    // itself sync when alignment_ingress_storage_ is unavailable).
+    try{
+        for(std::size_t i=0;i<count;++i){
+            auto& d=*lanes[i]->impl_;
+            const auto& a=alignments[i];
+            d.commit_and_align(a.shifted_ids,a.continuing,{},a.history_only);
+        }
+    }catch(...){
+        for(std::size_t i=0;i<count;++i)lanes[i]->impl_->sync();
+        throw;
+    }
+}
+
 void TextDecoder::verify(std::span<const std::int32_t> ids,int start){impl_->run(ids,start,true);}
 bool TextDecoder::dense_external_block()const noexcept{
     return impl_->fully_dense_short_qsa(8,impl_->frontier_);

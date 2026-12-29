@@ -66,5 +66,6 @@ private:
     std::array<std::uint32_t,kMaximumConcurrency> pending_lanes_{};
     std::size_t pending_count_=0;
     bool packed_pending_=false;
+    bool tp2_mtp4_pending_=false;
 };
 } // namespace ninfer::targets::qwen4_35b_a3b
