@@ -505,6 +505,8 @@ if(NINFER_BUILD_SERVE)
     serve/generation_service.cpp
     serve/external_vision.cpp
     serve/request_log.cpp
+    serve/routes_schema.cpp
+    serve/static_files.cpp
     serve/live_http.cpp
     serve/http_server.cpp
     serve/responses_http.cpp

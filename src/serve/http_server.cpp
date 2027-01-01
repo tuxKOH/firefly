@@ -4,6 +4,8 @@
 #include "serve/console_log.h"
 #include "serve/openai_schema.h"
 #include "serve/request_log.h"
+#include "serve/routes_schema.h"
+#include "serve/static_files.h"
 #include "serve/translate.h"
 
 #include <nlohmann/json.hpp>
@@ -12,8 +14,11 @@
 #include <chrono>
 #include <cstdlib>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -392,6 +397,74 @@ void HttpServer::register_routes() {
                  });
     server_.Post("/v1/messages", [this](const httplib::Request& req, httplib::Response& res) {
         handle_messages(req, res);
+    });
+
+    // Machine-readable schema of every registered route.
+    server_.Get("/v1/ninfer/routes", [](const httplib::Request&, httplib::Response& res) {
+        res.set_content(firefly_route_schema_json(), "application/json");
+    });
+
+    // Static distribution of the UI bundle
+    // (React, Router, Mantine, Swagger UI).
+    // Registered last so every API route above keeps
+    // precedence; the root is configurable through SERVER_ROOT_UI_DIR.
+    std::string ninfer_root_ui_dir = "SERVER_ROOT_UI_DIR";
+    if (const char* env = std::getenv("SERVER_ROOT_UI_DIR"); env && *env) {
+        ninfer_root_ui_dir = env;
+    }
+    server_.Get(R"(.*)", [ninfer_root_ui_dir](const httplib::Request& req, httplib::Response& res) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(ninfer_root_ui_dir, ec)) {
+            res.status = 404;
+            res.set_content("static UI directory not found: '" + ninfer_root_ui_dir +
+                                "'; set SERVER_ROOT_UI_DIR to the SERVER_ROOT_UI_DIR folder",
+                            "text/plain");
+            return;
+        }
+        std::string url_path = req.path;
+        if (url_path.empty() || url_path == "/") {
+            url_path = "/index.html";
+        }
+        const std::string file_path = resolve_static_file_path(ninfer_root_ui_dir, url_path);
+        if (file_path.empty()) {
+            res.status = 404;
+            res.set_content("not found", "text/plain");
+            return;
+        }
+        if (!std::filesystem::is_regular_file(file_path, ec)) {
+            if (!spa_fallback_needed(url_path)) {
+                res.status = 404;
+                res.set_content("not found", "text/plain");
+                return;
+            }
+            // SPA route without a file: fall back to index.html so the client
+            // router can resolve the path.
+            const std::string index_path = resolve_static_file_path(ninfer_root_ui_dir, "/index.html");
+            if (index_path.empty() || !std::filesystem::is_regular_file(index_path, ec)) {
+                res.status = 404;
+                res.set_content("not found", "text/plain");
+                return;
+            }
+            std::ifstream input(index_path, std::ios::binary);
+            if (!input) {
+                res.status = 404;
+                res.set_content("not found", "text/plain");
+                return;
+            }
+            std::ostringstream buffer;
+            buffer << input.rdbuf();
+            res.set_content(buffer.str(), "text/html");
+            return;
+        }
+        std::ifstream input(file_path, std::ios::binary);
+        if (!input) {
+            res.status = 404;
+            res.set_content("not found", "text/plain");
+            return;
+        }
+        std::ostringstream buffer;
+        buffer << input.rdbuf();
+        res.set_content(buffer.str(), static_file_content_type(file_path));
     });
 }
 
