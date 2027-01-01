@@ -1868,7 +1868,17 @@ public:
             }else{
                 auto selected=matrix(b.selected,2051,count);
                 ops::positive_multihead_scores(query,keys,scores,stream);
-                if(ram_kv_.gpu_tokens)
+                // For fully resident KV, every logical page is live. The paged
+                // overload batches selection across rows and returns logical IDs.
+                // Restrict this to wide TP2 prefill in the tested 32K envelope.
+                const bool resident_prefill=ranks_==2 && fast_decode_ && !graph_body_ &&
+                    !batch_groups && !snapshots && !observer_ && !vision_active_ &&
+                    !ram_kv_.gpu_tokens && layer<Config::layers/4 && count>=16 &&
+                    groups>ops::kGqaShortScoreMaximumGroups && groups<=8192 &&
+                    qpart.dtype==DType::FP16 && rank.kv[layer].dtype==DType::I8 &&
+                    rank.kv[layer].block_table.ne[0]>=(start+tokens+63)/64 &&
+                    rank.kv[layer].block_table.ne[0]<=16384;
+                if(ram_kv_.gpu_tokens || resident_prefill)
                     ops::causal_group_topk(scores,pos,rank.kv[layer].block_table,selected,*rank.workspace,stream);
                 else ops::causal_group_topk(scores,pos,selected,*rank.workspace,stream);
                 ops::gqa_attention_selected(qpart,pos,selected,.0625F,rank.kv[layer],*rank.workspace,out,stream);

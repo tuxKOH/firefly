@@ -47,7 +47,8 @@ std::vector<int> select_oracle(const std::vector<float>& scores,
     return result;
 }
 
-int selection_case(int capacity, int width, bool sparse=false, bool full_history_cases=false) {
+int selection_case(int capacity, int width, bool sparse=false, bool full_history_cases=false,
+                   bool all_pages_live=false) {
     const int groups = (capacity + 3) / 4;
     std::vector<int> positions(width);
     for (int t = 0; t < width; ++t) positions[t] = capacity - width + t;
@@ -56,7 +57,7 @@ int selection_case(int capacity, int width, bool sparse=false, bool full_history
     for (auto& score : scores) score = static_cast<float>(random() % 2048) / 16;
     std::vector<int> table(sparse?(capacity+kPagedKVPageSize-1)/kPagedKVPageSize:0);
     for(std::size_t page=0;page<table.size();++page)
-        table[page]=page%4==1?-1:static_cast<int>(table.size()-page-1);
+        table[page]=!all_pages_live && page%4==1?-1:static_cast<int>(table.size()-page-1);
     GuardedDeviceBuffer dt(std::max<std::size_t>(table.size(),1)*sizeof(int));
     GuardedDeviceBuffer ds(scores.size() * 4), dp(width * 4), dout(width * 2051 * 4);
     const auto required = ops::causal_group_topk_workspace_bytes(groups, width);
@@ -111,7 +112,7 @@ int selection_case(int capacity, int width, bool sparse=false, bool full_history
             }
             ds.copy_from_host(scores.data(), ds.bytes());
             dp.copy_from_host(positions.data(), dp.bytes());
-            if(sparse){
+            if(sparse && !all_pages_live){
                 for (std::size_t page = 0; page < table.size(); ++page) {
                     if (full_history_cases && replay != 2) {
                         table[page] = page % 3 == static_cast<std::size_t>(replay % 3)
@@ -130,7 +131,7 @@ int selection_case(int capacity, int width, bool sparse=false, bool full_history
         dout.copy_to_host(actual.data(), dout.bytes());
         failures += verify_exact(sparse?"resident 512-group top-k and unfinished tail":
                                          "causal 512-group top-k and unfinished tail",actual,
-                                  select_oracle(scores,positions,groups,table));
+                                  select_oracle(scores,positions,groups,all_pages_live ? std::vector<int>{} : table));
         failures += ds.verify_guards("QSA scores");
         failures += dp.verify_guards("QSA positions");
         failures += dout.verify_guards("QSA selected indices");
@@ -419,6 +420,10 @@ int main() {
     }
     for(int capacity:{4,2053,8195,85000})
         failures+=selection_case(capacity,std::min(capacity,5),true);
+    // A permuted but fully populated page table must agree with the unrestricted
+    // stable-sort oracle, including ties, unfinished groups and graph replay.
+    for (int capacity : {8192, 8196, 32644, 32768})
+        failures += selection_case(capacity, 16, true, true, true);
     failures += selection_case(8195, 129, true, true);
     failures += selection_case(85000, 394, true, true);
     failures += selection_case(1048576, 32, true, true);
